@@ -108,62 +108,147 @@ type TableInfo struct {
 // internal schemas hold one table per chunk, thousands in a large database.
 const userSchemas = `n.nspname NOT IN ('pg_catalog','information_schema','timescaledb_information','timescaledb_experimental') AND n.nspname NOT LIKE 'pg\_toast%' AND n.nspname NOT LIKE 'pg\_temp\_%' AND n.nspname NOT LIKE '\_timescaledb\_%'`
 
+// rowEstimate is the SQL for the row estimate of the relation c: the
+// planner's figure when the table was analyzed, else the live tuple
+// counter, which counts inserts before the first analyze (autovacuum skips
+// tables with fewer than about 50 changed rows). The counter is 0 after a
+// statistics reset too, so 0 from it reads as unknown, -1. A partitioned
+// table is never analyzed by autovacuum, so it sums its leaf partitions.
+const rowEstimate = `CASE
+	WHEN c.relkind = 'p' THEN (
+	  SELECT CASE WHEN count(*) = 0 OR bool_or(e >= 0) THEN COALESCE(sum(greatest(e, 0)), 0)::bigint ELSE -1 END
+	  FROM pg_partition_tree(c.oid) t
+	  JOIN pg_class l ON l.oid = t.relid
+	  CROSS JOIN LATERAL (SELECT CASE WHEN l.reltuples >= 0 THEN l.reltuples::bigint
+	                                  WHEN pg_stat_get_live_tuples(l.oid) > 0 THEN pg_stat_get_live_tuples(l.oid)
+	                                  ELSE -1 END AS e) x
+	  WHERE t.isleaf)
+	WHEN c.reltuples >= 0 THEN c.reltuples::bigint
+	WHEN pg_stat_get_live_tuples(c.oid) > 0 THEN pg_stat_get_live_tuples(c.oid)
+	ELSE -1 END`
+
 // hyperInfo describes a TimescaleDB hypertable. Its rows live in chunk
 // tables (and compressed chunks in tables of their own), so pg_class has
-// the figures of an empty table for the hypertable itself.
+// the figures of an empty table for the hypertable itself. A continuous
+// aggregate is a view whose rows live in a hypertable of its own; view
+// marks it, with the figures of that hypertable.
 type hyperInfo struct {
 	size, rows int64
 	compressed bool
+	view       bool
 }
 
-// hypertables returns the hypertables of the database by oid, or of only
-// the given one when oid is not 0. It returns nil without TimescaleDB, and
-// also when the lookup fails: the figures are a nicety, not a requirement.
+// hypertables returns the hypertables and continuous aggregates of the
+// database by oid, or only the given one when oid is not 0. It returns nil
+// without TimescaleDB, and also when the lookup fails: the figures are a
+// nicety, not a requirement.
 func hypertables(ctx context.Context, q querier, oid uint32) map[uint32]hyperInfo {
 	var has bool
 	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_extension WHERE extname = 'timescaledb')`).Scan(&has); err != nil || !has {
 		return nil
 	}
-	rows, err := q.Query(ctx, `
-		SELECT c.oid, hypertable_size(c.oid), approximate_row_count(c.oid), h.compression_enabled
+	out := map[uint32]hyperInfo{}
+	src := map[uint32]uint32{} // the hypertable holding the rows, by the oid it is listed under
+	scan := func(sql string) bool {
+		rows, err := q.Query(ctx, sql, oid)
+		if err != nil {
+			return false
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var o, ht uint32
+			var size, n *int64
+			var h hyperInfo
+			if rows.Scan(&o, &ht, &size, &n, &h.compressed, &h.view) != nil {
+				return false
+			}
+			if size != nil {
+				h.size = *size
+			}
+			if n != nil {
+				h.rows = *n
+			}
+			out[o], src[ht] = h, o
+		}
+		return rows.Err() == nil
+	}
+	if !scan(`
+		SELECT c.oid, c.oid, hypertable_size(c.oid), approximate_row_count(c.oid), h.compression_enabled, false
 		FROM timescaledb_information.hypertables h
 		JOIN pg_namespace n ON n.nspname = h.hypertable_schema
 		JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = h.hypertable_name
-		WHERE $1::oid = 0 OR c.oid = $1::oid`, oid)
+		WHERE $1::oid = 0 OR c.oid = $1::oid`) {
+		return nil
+	}
+	// Continuous aggregates are looked up apart, so that a failure here
+	// still leaves the hypertables.
+	scan(`
+		SELECT v.oid, m.oid, hypertable_size(m.oid), approximate_row_count(m.oid), false, true
+		FROM timescaledb_information.continuous_aggregates a
+		JOIN pg_class v ON v.oid = to_regclass(quote_ident(a.view_schema) || '.' || quote_ident(a.view_name))
+		JOIN pg_class m ON m.oid = to_regclass(quote_ident(a.materialization_hypertable_schema) || '.' || quote_ident(a.materialization_hypertable_name))
+		WHERE $1::oid = 0 OR v.oid = $1::oid`)
+	if len(src) == 0 {
+		return out
+	}
+	hts := make([]uint32, 0, len(src))
+	for ht := range src {
+		hts = append(hts, ht)
+	}
+	// approximate_row_count reads reltuples, which says 0 for a compressed
+	// chunk (its rows live in a compressed table that autovacuum may never
+	// analyze) and -1 for a chunk not analyzed yet. Count those from the
+	// row count recorded at compression and from the live tuple counter
+	// instead, and keep whichever figure is larger. The catalog is
+	// internal and its layout changes between versions (a chunk row names
+	// its table by relid since 2.2x, by schema_name and table_name
+	// before), so the chunk row is read as JSON, and a failed lookup
+	// leaves the first figures alone.
+	rows, err := q.Query(ctx, `
+		SELECT i.inhparent, sum(COALESCE(z.n, 0) +
+		         CASE WHEN cc.reltuples >= 0 THEN cc.reltuples::bigint
+		              ELSE COALESCE(pg_stat_get_live_tuples(cc.oid), 0) END)::bigint
+		FROM pg_inherits i
+		JOIN pg_class cc ON cc.oid = i.inhrelid
+		LEFT JOIN (
+		  SELECT CASE WHEN j ? 'relid' THEN to_regclass(j->>'relid')
+		              ELSE to_regclass(quote_ident(j->>'schema_name') || '.' || quote_ident(j->>'table_name')) END AS rel,
+		         s.numrows_pre_compression AS n
+		  FROM _timescaledb_catalog.hypertable h
+		  JOIN _timescaledb_catalog.chunk ch ON ch.hypertable_id = h.id
+		  CROSS JOIN LATERAL to_jsonb(ch) j
+		  JOIN _timescaledb_catalog.compression_chunk_size s ON s.chunk_id = ch.id
+		  WHERE to_regclass(quote_ident(h.schema_name) || '.' || quote_ident(h.table_name)) = ANY($1::oid[])
+		) z ON z.rel = cc.oid
+		WHERE i.inhparent = ANY($1::oid[])
+		GROUP BY i.inhparent`, hts)
 	if err != nil {
-		return nil
+		return out
 	}
-	out := map[uint32]hyperInfo{}
+	defer rows.Close()
 	for rows.Next() {
-		var o uint32
-		var size, n *int64
-		var h hyperInfo
-		if rows.Scan(&o, &size, &n, &h.compressed) != nil {
-			rows.Close()
-			return nil
+		var ht uint32
+		var n int64
+		if rows.Scan(&ht, &n) != nil {
+			return out
 		}
-		if size != nil {
-			h.size = *size
+		o := src[ht]
+		if h, ok := out[o]; ok && n > h.rows {
+			h.rows = n
+			out[o] = h
 		}
-		if n != nil {
-			h.rows = *n
-		}
-		out[o] = h
-	}
-	if rows.Err() != nil {
-		return nil
 	}
 	return out
 }
 
 func listTables(ctx context.Context, q querier) ([]TableInfo, []string, error) {
 	rows, err := q.Query(ctx, `
-		SELECT c.oid, n.nspname, c.relname, c.relkind::text, c.reltuples::bigint,
+		SELECT c.oid, n.nspname, c.relname, c.relkind::text, `+rowEstimate+`,
 		       CASE WHEN c.relkind IN ('r','m','p') THEN pg_total_relation_size(c.oid) END,
 		       obj_description(c.oid, 'pg_class')
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r','v','m','f','p') AND NOT c.relispartition AND `+userSchemas+`
-		ORDER BY 1, 2`)
+		ORDER BY 2, 3`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -182,7 +267,7 @@ func listTables(ctx context.Context, q querier) ([]TableInfo, []string, error) {
 		for i, oid := range oids {
 			if h, ok := hts[oid]; ok {
 				size := h.size
-				tables[i].Size, tables[i].Estimate, tables[i].Hypertable = &size, h.rows, true
+				tables[i].Size, tables[i].Estimate, tables[i].Hypertable = &size, h.rows, !h.view
 			}
 		}
 	}
@@ -222,7 +307,7 @@ func (db *DB) tableMeta(ctx context.Context, schema, name string, fresh bool) (*
 func loadMeta(ctx context.Context, q querier, schema, name string) (*TableMeta, error) {
 	m := &TableMeta{Schema: schema, Name: name}
 	err := q.QueryRow(ctx, `
-		SELECT c.oid, c.relkind::text, c.reltuples::bigint,
+		SELECT c.oid, c.relkind::text, `+rowEstimate+`,
 		       CASE WHEN c.relkind IN ('r','m','p') THEN pg_total_relation_size(c.oid) END,
 		       obj_description(c.oid, 'pg_class'),
 		       CASE WHEN c.relkind IN ('v','m') THEN pg_get_viewdef(c.oid, true) END,
@@ -287,6 +372,12 @@ func loadMeta(ctx context.Context, q querier, schema, name string) (*TableMeta, 
 			if m.Dimensions, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if m.Kind == "v" {
+		if h, ok := hypertables(ctx, q, m.OID)[m.OID]; ok && h.view {
+			size := h.size
+			m.Size, m.Estimate = &size, h.rows
 		}
 	}
 	// Without a primary key, a unique index on not-null columns names each

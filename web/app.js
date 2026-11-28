@@ -1500,9 +1500,13 @@ function renderLogin(err) {
 
 // ============================================================ shell + sidebar
 
+// Table names sort as people read them: case aside, and with numbers in
+// order (t2 before t10). Names equal that way keep the server's byte order.
+const nameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
 async function loadTables() {
   const r = await api("tables");
-  S.tables = r.tables;
+  S.tables = r.tables.sort((a, b) => nameOrder.compare(a.name, b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   S.schemas = r.schemas;
 }
 
@@ -1591,7 +1595,7 @@ function paintTables() {
     for (const t of tables) {
       const active = cur && cur.schema === t.schema && cur.name === t.name;
       const kind = { r: "Table", v: "View", m: "Materialized view", f: "Foreign table", p: "Partitioned table" }[t.kind];
-      h += `<a class="tbl ${active ? "active" : ""}" href="#/t/${encodeURIComponent(t.schema)}/${encodeURIComponent(t.name)}" title="${esc(kind + (t.comment ? ": " + t.comment : ""))}">${icon("k-" + t.kind)}<span class="nm">${esc(t.name)}</span><span class="est">${t.kind === "v" ? "" : compact(t.estimate)}</span></a>`;
+      h += `<a class="tbl ${active ? "active" : ""}" href="#/t/${encodeURIComponent(t.schema)}/${encodeURIComponent(t.name)}" title="${esc(kind + (t.comment ? ": " + t.comment : ""))}">${icon("k-" + t.kind)}<span class="nm">${esc(t.name)}</span><span class="est">${compact(t.estimate)}</span></a>`;
     }
   }
   if (!h) h = `<div class="side-empty">${q ? "No table matches “" + esc(S.filterText) + "”." : "No tables yet. Create one in the SQL editor."}</div>`;
@@ -2857,7 +2861,7 @@ class TableView {
     this.body.innerHTML = `<div class="struct">
       <div class="facts">
         <div><b>Kind</b><span>${kind}</span></div>
-        ${m.kind !== "v" ? `<div><b>Rows (estimate)</b><span>${m.estimate >= 0 ? fmtN(m.estimate) : "not analyzed"}</span></div>` : ""}
+        ${m.kind !== "v" || m.estimate >= 0 ? `<div><b>Rows (estimate)</b><span>${m.estimate >= 0 ? fmtN(m.estimate) : "not analyzed"}</span></div>` : ""}
         ${m.size != null ? `<div><b>Size on disk</b><span>${fmtBytes(m.size)}</span></div>` : ""}
         <div><b>Fields</b><span>${m.columns.length}</span></div>
         <div><b>${m.keyIndex ? "Row key" : "Primary key"}</b><span>${m.pk.length ? esc(m.pk.join(", ")) + (m.keyIndex ? ` <span class="muted">(index ${esc(m.keyIndex)})</span>` : "") : "none"}</span></div>

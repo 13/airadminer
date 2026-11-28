@@ -1090,6 +1090,32 @@ func TestIntegrationTimescaleHypertable(t *testing.T) {
 		ANALYZE;`); err != nil {
 		t.Fatal(err)
 	}
+	// u is compressed and never analyzed: reltuples says 0 for each of its
+	// chunks, so approximate_row_count alone counts no rows.
+	if _, err := conn.Exec(context.Background(), `
+		CREATE TABLE u (t timestamptz NOT NULL, v text);
+		SELECT create_hypertable('u', 't', chunk_time_interval => interval '1 day');
+		INSERT INTO u SELECT '2026-01-01'::timestamptz + i * interval '1 hour', i::text FROM generate_series(0, 71) i;
+		ALTER TABLE u SET (timescaledb.compress);
+		SELECT compress_chunk(c) FROM show_chunks('u') c;`); err != nil {
+		t.Fatal(err)
+	}
+	// ca is a continuous aggregate: a view whose rows live in a hypertable
+	// of its own. It is listed as a view, with that hypertable's figures.
+	// It is made on a connection of its own: a session that ends hands its
+	// row counters to the statistics system at once, an idle one only
+	// after 10 seconds.
+	caConn, err := pgx.Connect(context.Background(), du.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = caConn.Exec(context.Background(), `
+		CREATE MATERIALIZED VIEW ca WITH (timescaledb.continuous) AS
+		  SELECT time_bucket('1 hour', t) AS b, count(*) FROM m GROUP BY 1 WITH DATA;`)
+	caConn.Close(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := newApp(config{addr: "127.0.0.1:0"})
 	defer a.closeAll()
 	c := signIn(t, a, db)
@@ -1106,6 +1132,9 @@ func TestIntegrationTimescaleHypertable(t *testing.T) {
 		if strings.Contains(tb["schema"].(string), "timescaledb") {
 			t.Fatalf("internal table %s.%s listed", tb["schema"], tb["name"])
 		}
+		if tb["name"] == "u" && tb["estimate"].(float64) != 72 {
+			t.Errorf("unanalyzed compressed hypertable estimate %v, want 72", tb["estimate"])
+		}
 		if tb["name"] == "m" || tb["name"] == "z" {
 			found++
 			if tb["hypertable"] != true || tb["size"].(float64) < 16384 || tb["estimate"].(float64) <= 0 {
@@ -1115,6 +1144,23 @@ func TestIntegrationTimescaleHypertable(t *testing.T) {
 	}
 	if found != 2 {
 		t.Fatalf("found %d hypertables", found)
+	}
+	// The aggregate's chunks are not analyzed yet, so its rows are counted
+	// by the live tuple counter, which can take a moment to arrive.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		var ca map[string]any
+		_, out := c.call("tables", nil)
+		for _, tb := range out["tables"].([]any) {
+			if tb := tb.(map[string]any); tb["name"] == "ca" {
+				ca = tb
+			}
+		}
+		if ca != nil && ca["kind"] == "v" && ca["hypertable"] == nil && ca["estimate"] == float64(72) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("continuous aggregate: %v", ca)
+		}
 	}
 
 	inheritedKeysWork(t, c, map[string]any{"schema": "public", "name": "m"}, 72)
@@ -1229,5 +1275,71 @@ func TestIntegrationFilterValues(t *testing.T) {
 	}
 	if code, _ := c.call("values", map[string]any{"schema": "public", "name": "small", "col": "nope"}); code == 200 {
 		t.Error("unknown column accepted")
+	}
+}
+
+// The sidebar lists tables by schema, then name, whatever order they were
+// created in.
+func TestIntegrationTablesSortedByName(t *testing.T) {
+	db := testDB(t, `
+		CREATE SCHEMA b; CREATE SCHEMA a;
+		CREATE TABLE b.y (); CREATE TABLE b.x ();
+		CREATE TABLE a.z (); CREATE TABLE a.w ();
+		CREATE TABLE public.t2 (); CREATE TABLE public.t1 ();`)
+	a := newApp(config{addr: "127.0.0.1:0"})
+	defer a.closeAll()
+	c := signIn(t, a, db)
+	_, out := c.call("tables", nil)
+	var got []string
+	for _, tb := range out["tables"].([]any) {
+		tb := tb.(map[string]any)
+		got = append(got, tb["schema"].(string)+"."+tb["name"].(string))
+	}
+	want := "a.w a.z b.x b.y public.t1 public.t2"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("tables %v, want %s", got, want)
+	}
+}
+
+// Tables that autovacuum has not analyzed yet still get a row estimate:
+// from the live tuple counter, and a partitioned table (which autovacuum
+// never analyzes) from its partitions. Without either it stays unknown.
+func TestIntegrationRowEstimates(t *testing.T) {
+	db := testDB(t, `
+		CREATE TABLE few (v int); INSERT INTO few VALUES (1), (2), (3);
+		CREATE TABLE none (v int);
+		CREATE TABLE parts (k int, v int) PARTITION BY RANGE (k);
+		CREATE TABLE parts_a PARTITION OF parts FOR VALUES FROM (0) TO (10);
+		CREATE TABLE parts_b PARTITION OF parts FOR VALUES FROM (10) TO (20);
+		INSERT INTO parts SELECT i, i FROM generate_series(0, 15) i;
+		CREATE VIEW vw AS SELECT * FROM few;`)
+	a := newApp(config{addr: "127.0.0.1:0"})
+	defer a.closeAll()
+	c := signIn(t, a, db)
+	want := map[string]float64{"few": 3, "none": -1, "parts": 16, "vw": -1}
+	// The counters of the session that inserted reach the statistics
+	// system within a second of it ending.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := map[string]float64{}
+		_, out := c.call("tables", nil)
+		for _, tb := range out["tables"].([]any) {
+			tb := tb.(map[string]any)
+			got[tb["name"].(string)] = tb["estimate"].(float64)
+		}
+		ok := true
+		for n, w := range want {
+			ok = ok && got[n] == w
+		}
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("estimates %v, want %v", got, want)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if _, m := c.call("table", map[string]any{"schema": "public", "name": "parts"}); m["estimate"] != float64(16) {
+		t.Fatalf("partitioned table meta estimate %v", m["estimate"])
 	}
 }
